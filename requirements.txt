@@ -1,0 +1,10 @@
+pipecat-ai
+sounddevice
+pyaudio
+mlx
+mlx-whisper
+mlx-lm
+kokoro-onnx
+websockets
+soundfile
+numpy

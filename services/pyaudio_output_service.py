@@ -1,0 +1,202 @@
+import asyncio
+import pyaudio
+import threading
+import queue
+import time
+from pipecat.frames.frames import AudioRawFrame, Frame, StartFrame, EndFrame, CancelFrame, StartInterruptionFrame
+from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
+
+class PyAudioOutputService(FrameProcessor):
+    # Class variable for echo suppression - accessible from other services
+    _instance = None
+    
+    def __init__(self, sample_rate: int = 48000, channels: int = 1, device_index: int = None, **kwargs):
+        super().__init__(**kwargs)
+        self._sample_rate = sample_rate
+        self._channels = channels
+        self._device_index = device_index
+        self._pyaudio = None
+        self._stream = None
+        self._frame_count = 0
+        self._tts_frame_count = 0
+        
+        # Background thread for non-blocking audio playback
+        self._audio_queue = queue.Queue(maxsize=2000)  # Large queue for long utterances
+        self._audio_thread = None
+        self._running = False
+        
+        # Echo suppression: track when we're actively playing audio
+        self._is_speaking = False
+        self._last_audio_time = 0
+        self._speaking_lock = threading.Lock()
+        
+        # Store singleton reference for echo check
+        PyAudioOutputService._instance = self
+        
+        # Force started flag to True to bypass "not started" frame dropping
+        self._FrameProcessor__started = True
+        print(f"✅ PyAudioOutputService initialized for device {self._device_index}")
+    
+    @property
+    def is_speaking(self) -> bool:
+        """Returns True if audio is currently being played (for echo suppression)."""
+        with self._speaking_lock:
+            # Consider speaking if we played audio in the last 0.15 seconds (reduced from 0.5s)
+            return self._is_speaking or (time.time() - self._last_audio_time < 0.15)
+    
+    @classmethod
+    def get_instance(cls):
+        """Get the singleton instance for echo suppression checks."""
+        return cls._instance
+
+    def _clear_audio_queue(self):
+        """Clear all pending audio from the queue (for interruptions)."""
+        cleared = 0
+        while True:
+            try:
+                self._audio_queue.get_nowait()
+                cleared += 1
+            except queue.Empty:
+                break
+        if cleared > 0:
+            print(f"🗑️ Cleared {cleared} audio chunks from queue")
+
+    def _audio_writer_thread(self):
+        """Background thread that writes audio to PyAudio stream."""
+        while self._running:
+            try:
+                audio_data = self._audio_queue.get(timeout=0.1)
+                if audio_data is None:  # Poison pill
+                    with self._speaking_lock:
+                        self._is_speaking = False
+                    break
+                if self._stream:
+                    with self._speaking_lock:
+                        self._is_speaking = True
+                    self._stream.write(audio_data)
+                    with self._speaking_lock:
+                        self._last_audio_time = time.time()
+                    
+                    # Register with AEC service for echo cancellation
+                    try:
+                        from services.aec_service import AECService
+                        aec = AECService.get_instance()
+                        if aec:
+                            aec.register_output_audio(audio_data, self._sample_rate)
+                    except Exception:
+                        pass  # AEC not available, that's fine
+                        
+            except queue.Empty:
+                # No audio in queue - we're not actively speaking
+                with self._speaking_lock:
+                    self._is_speaking = False
+                continue
+            except Exception as e:
+                print(f"❌ Audio writer thread error: {e}")
+
+    async def _start_stream(self):
+        print(f"🎬 Initializing PyAudio stream: {self._sample_rate}Hz, {self._channels} channels, device {self._device_index}")
+        if self._stream:
+            return  # Already open
+        
+        try:
+            if not self._pyaudio:
+                self._pyaudio = pyaudio.PyAudio()
+            
+            self._stream = self._pyaudio.open(
+                format=pyaudio.paInt16,
+                channels=self._channels,
+                rate=self._sample_rate,
+                output=True,
+                output_device_index=self._device_index,
+                frames_per_buffer=2048  # Larger buffer for smoother playback
+            )
+            
+            # Start background audio thread
+            self._running = True
+            self._audio_thread = threading.Thread(target=self._audio_writer_thread, daemon=True)
+            self._audio_thread.start()
+            
+            print("✅ PyAudio stream opened successfully")
+        except Exception as e:
+            print(f"❌ Failed to open PyAudio stream: {e}")
+            self._stream = None
+
+    async def _stop_stream(self):
+        print("🛑 Closing PyAudio stream")
+        
+        # Stop the background thread
+        self._running = False
+        if self._audio_queue:
+            try:
+                self._audio_queue.put_nowait(None)  # Poison pill
+            except:
+                pass
+        
+        if self._audio_thread:
+            self._audio_thread.join(timeout=1.0)
+            self._audio_thread = None
+        
+        if self._stream:
+            try:
+                self._stream.stop_stream()
+                self._stream.close()
+            except Exception as e:
+                print(f"⚠️ Error closing stream: {e}")
+            self._stream = None
+        if self._pyaudio:
+            try:
+                self._pyaudio.terminate()
+            except Exception as e:
+                print(f"⚠️ Error terminating PyAudio: {e}")
+            self._pyaudio = None
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        # Only log Start/End frames
+        if isinstance(frame, (StartFrame, EndFrame, CancelFrame)):
+            print(f"DEBUG: PyAudioOutputService received {type(frame).__name__}")
+        
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, StartFrame):
+            await self._start_stream()
+        elif isinstance(frame, EndFrame) or isinstance(frame, CancelFrame):
+            await self._stop_stream()
+        elif isinstance(frame, StartInterruptionFrame):
+            # User interrupted - clear the audio queue so bot stops speaking
+            self._clear_audio_queue()
+            print("🛑 Interrupted! Clearing audio queue.")
+        elif isinstance(frame, AudioRawFrame):
+            self._frame_count += 1
+            
+            # IMPORTANT: Filter out mic input audio!
+            # TTS outputs at 48kHz, mic input is at 16kHz
+            # Only play audio that matches our expected sample rate
+            if frame.sample_rate != self._sample_rate:
+                # Skip mic passthrough audio (16kHz) or other non-TTS audio
+                await self.push_frame(frame, direction)
+                return
+            
+            if not self._stream:
+                print("⚠️ PyAudioOutputService: StartFrame missed, auto-initializing stream...")
+                await self._start_stream()
+                
+            if self._stream and self._running:
+                try:
+                    self._tts_frame_count += 1
+                    if self._tts_frame_count % 50 == 0:
+                        print(f"DEBUG: Writing TTS audio chunk (total: {self._tts_frame_count})")
+                    
+                    # Copy the audio bytes and queue for background thread
+                    audio_data = bytes(frame.audio)
+                    
+                    try:
+                        self._audio_queue.put(audio_data, timeout=0.1)
+                    except queue.Full:
+                        print("⚠️ Audio queue full, dropping frame")
+                    
+                except Exception as e:
+                    print(f"❌ PyAudio playback error: {e}")
+        
+        # Always push downstream
+        await self.push_frame(frame, direction)

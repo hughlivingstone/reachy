@@ -1,0 +1,125 @@
+
+import asyncio
+import time
+from typing import AsyncGenerator
+
+from pipecat.frames.frames import (
+    AudioRawFrame, 
+    ErrorFrame, 
+    TextFrame, 
+    Frame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame
+)
+from pipecat.services.ai_service import AIService
+from pipecat.processors.frame_processor import FrameDirection
+import mlx_whisper
+import numpy as np
+
+# Global lock for Metal access
+metal_lock = asyncio.Lock()
+
+class MLXWhisperService(AIService):
+    """
+    MLX Whisper-based STT service that accumulates audio until user stops speaking.
+    
+    Unlike streaming STT services, Whisper works best with complete utterances,
+    so we buffer audio during speech and transcribe when silence is detected.
+    """
+    
+    def __init__(self, model: str = "mlx-community/whisper-small.en-mlx-q4", **kwargs):
+        # Use whisper-small.en for faster transcription (vs large-v3-turbo)
+        super().__init__(**kwargs)
+        self._model = model
+        self._audio_buffer = bytearray()
+        self._is_speaking = False
+        self._sample_rate = 16000
+        # Echo suppression tracking
+        self._bot_was_speaking_at_start = False
+        # Force started to avoid errors during initialization
+        self._FrameProcessor__started = True
+        print(f"Initializing MLX Whisper with model: {self._model}")
+
+    def _is_bot_speaking(self) -> bool:
+        """Check if the bot is currently speaking (for echo suppression)."""
+        try:
+            from services.pyaudio_output_service import PyAudioOutputService
+            output_service = PyAudioOutputService.get_instance()
+            if output_service:
+                return output_service.is_speaking
+        except Exception:
+            pass
+        return False
+    
+    def _get_bot_speaking_duration(self) -> float:
+        """Get how long the bot has been speaking (for interrupt detection)."""
+        try:
+            from services.pyaudio_output_service import PyAudioOutputService
+            output_service = PyAudioOutputService.get_instance()
+            if output_service and output_service._last_audio_time > 0:
+                # Return how long ago audio started (approximation)
+                return time.time() - output_service._last_audio_time
+        except Exception:
+            pass
+        return float('inf')
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        
+        if isinstance(frame, UserStartedSpeakingFrame):
+            # User started speaking - clear buffer and start collecting
+            self._audio_buffer.clear()
+            self._is_speaking = True
+            print("🎙️ Listening...")
+            
+        elif isinstance(frame, UserStoppedSpeakingFrame):
+            # User stopped speaking - transcribe accumulated audio
+            self._is_speaking = False
+            if len(self._audio_buffer) > 0:
+                await self._transcribe_buffer(direction)
+            
+        elif isinstance(frame, AudioRawFrame):
+            # Accumulate audio while user is speaking
+            if self._is_speaking:
+                self._audio_buffer.extend(frame.audio)
+            # Pass audio through for other processors
+            await self.push_frame(frame, direction)
+            
+        else:
+            # Pass other frames through
+            await self.push_frame(frame, direction)
+
+    async def _transcribe_buffer(self, direction: FrameDirection):
+        """Transcribe the accumulated audio buffer."""
+        audio_bytes = bytes(self._audio_buffer)
+        self._audio_buffer.clear()
+        
+        if len(audio_bytes) < 3200:  # Less than 0.1s of audio - skip
+            return
+        
+        # Calculate audio duration for logging
+        audio_duration = len(audio_bytes) / (self._sample_rate * 2)  # 16-bit = 2 bytes per sample
+        print(f"🎤 Processing {audio_duration:.1f}s of speech...")
+
+        try:
+            # Convert bytes to float32 numpy array normalized to [-1, 1]
+            audio_np = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
+            # Use Metal GPU for faster transcription (smaller model should avoid crash)
+            # Transcribe
+            # Transcribe
+            async with metal_lock:
+                result = await asyncio.to_thread(
+                    mlx_whisper.transcribe,
+                    audio_np,
+                    path_or_hf_repo=self._model
+                )
+            
+            text = result.get("text", "").strip()
+            if text:
+                print(f"📝 You said: \"{text}\"")
+                await self.push_frame(TextFrame(text), direction)
+                
+        except Exception as e:
+            print(f"❌ STT Error: {e}")
+            await self.push_frame(ErrorFrame(f"STT Error: {e}"), direction)
