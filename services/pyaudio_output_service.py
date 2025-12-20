@@ -3,7 +3,7 @@ import pyaudio
 import threading
 import queue
 import time
-from pipecat.frames.frames import AudioRawFrame, Frame, StartFrame, EndFrame, CancelFrame, StartInterruptionFrame
+from pipecat.frames.frames import AudioRawFrame, Frame, StartFrame, EndFrame, CancelFrame, StartInterruptionFrame, UserStartedSpeakingFrame
 from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
 
 class PyAudioOutputService(FrameProcessor):
@@ -152,20 +152,21 @@ class PyAudioOutputService(FrameProcessor):
             self._pyaudio = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
-        # Only log Start/End frames
-        if isinstance(frame, (StartFrame, EndFrame, CancelFrame)):
+        # Log all frames except AudioRawFrame for debugging flow
+        if not isinstance(frame, AudioRawFrame):
             print(f"DEBUG: PyAudioOutputService received {type(frame).__name__}")
         
         await super().process_frame(frame, direction)
 
         if isinstance(frame, StartFrame):
             await self._start_stream()
-        elif isinstance(frame, EndFrame) or isinstance(frame, CancelFrame):
+        elif isinstance(frame, EndFrame):
             await self._stop_stream()
-        elif isinstance(frame, StartInterruptionFrame):
-            # User interrupted - clear the audio queue so bot stops speaking
+        elif isinstance(frame, (CancelFrame, StartInterruptionFrame, UserStartedSpeakingFrame)) or \
+             type(frame).__name__ == "UserSpeakingFrame":
+            # User interrupted or pipeline canceled - clear the audio queue so bot stops speaking
             self._clear_audio_queue()
-            print("🛑 Interrupted! Clearing audio queue.")
+            print(f"🛑 Interrupted ({type(frame).__name__})! Clearing audio queue.")
         elif isinstance(frame, AudioRawFrame):
             self._frame_count += 1
             

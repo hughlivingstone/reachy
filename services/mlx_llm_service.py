@@ -18,7 +18,7 @@ from mlx_lm import load, stream_generate
 from pipecat.processors.frame_processor import FrameDirection
 
 class MLXLLMService(AIService):
-    def __init__(self, model_path: str = "mlx-community/Llama-3.2-3B-Instruct-4bit", **kwargs):
+    def __init__(self, model_path: str = "introvoyz041/Qwen3-8B-NotSure-qx86-hi-mlx-mlx-4Bit", **kwargs):
         super().__init__(**kwargs)
         self._model_path = model_path
         # Force started to avoid errors
@@ -47,7 +47,8 @@ class MLXLLMService(AIService):
                 prompt = self._tokenizer.apply_chat_template(
                     self._context, 
                     tokenize=False, 
-                    add_generation_prompt=True
+                    add_generation_prompt=True,
+                    enable_thinking=False
                 )
                 
                 # We need to run synchronous generator in a thread or just iterate if fast enough?

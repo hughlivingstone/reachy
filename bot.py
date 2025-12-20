@@ -51,7 +51,7 @@ async def main():
             audio_in_enabled=True,
             vad_enabled=True,
             vad_audio_passthrough=True,
-            vad_analyzer=WebRTCVADAnalyzer(mode=1, params=VADParams(min_volume=0.01))
+            vad_analyzer=WebRTCVADAnalyzer(mode=3, params=VADParams(min_volume=0.1))
         )
     )
 
