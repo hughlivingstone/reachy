@@ -16,19 +16,41 @@ from pipecat.frames.frames import (
 )
 from pipecat.services.ai_service import AIService
 from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext 
+import asyncio
+import re
+import json
+from typing import AsyncGenerator, List, Optional
+
+from pipecat.frames.frames import (
+    Frame, 
+    TextFrame, 
+    LLMFullResponseStartFrame, 
+    LLMFullResponseEndFrame, 
+    ErrorFrame,
+    StartFrame,
+    EndFrame,
+    LLMSetToolsFrame
+)
+from pipecat.services.ai_service import AIService
+from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext 
 from mlx_lm import load, stream_generate
 from pipecat.processors.frame_processor import FrameDirection
+from loguru import logger
 
 class MLXLLMService(AIService):
-    def __init__(self, model_path: str = "introvoyz041/Qwen3-8B-NotSure-qx86-hi-mlx-mlx-4Bit", **kwargs):
+    def __init__(self, model_path: str = "mlx-community/Llama-3.2-3B-Instruct-4bit", **kwargs):
         super().__init__(**kwargs)
         self._model_path = model_path
         self._FrameProcessor__started = True
-        print(f"Loading LLM: {self._model_path}")
+        logger.info(f"Loading LLM: {self._model_path}")
         self._model, self._tokenizer = load(self._model_path)
-        print("LLM Loaded.")
+        logger.info("LLM Loaded.")
         
-        self._base_system_prompt = "You are a helpful voice assistant. Answer in one short sentence."
+        self._base_system_prompt = (
+            "You are a helpful voice assistant. Answer in one short sentence. "
+            "Do NOT use markdown formatting like bold (**text**) or italics (*text*). "
+            "Speak purely in natural text that is easy to read aloud."
+        )
         self._system_prompt = self._base_system_prompt
         self._context = [{"role": "system", "content": self._system_prompt}]
         self._tools = [] 
@@ -37,7 +59,7 @@ class MLXLLMService(AIService):
     def register_function(self, function_name, callback, start_callback=None):
         """Register a function to be called by the LLM."""
         self._functions[function_name] = callback
-        print(f"✅ Registered function: {function_name}")
+        logger.info(f"✅ Registered function: {function_name}")
 
     def _update_system_prompt_with_tools(self):
         """Inject tool definitions into the system prompt."""
@@ -48,9 +70,10 @@ class MLXLLMService(AIService):
         tools_json = json.dumps([t['function'] for t in self._tools], indent=2)
         instruction = (
             f"\nYou have access to the following tools:\n{tools_json}\n"
-            "To use a tool, you MUST output strictly in this format: [TOOL: function_name(arguments_dict_json)]\n"
+            "If a tool helps answer the query (e.g. weather), you MUST call it immediately using: [TOOL: function_name(arguments_dict_json)]\n"
             "Example: [TOOL: get_weather({\"location\": " + '"London"})]\n'
-            "After you receive the tool result, answer the user's question naturally."
+            "Do NOT explain or suggest the tool. Just call it.\n"
+            "If the request is general chat/jokes, answer directly WITHOUT a tool."
         )
         self._system_prompt = self._base_system_prompt + instruction
         # Update the system message in context
@@ -62,12 +85,12 @@ class MLXLLMService(AIService):
 
         if isinstance(frame, LLMSetToolsFrame):
             self._tools = frame.tools
-            print(f"🛠️ LLM Tools set: {[t['function']['name'] for t in self._tools]}")
+            logger.info(f"🛠️ LLM Tools set: {[t['function']['name'] for t in self._tools]}")
             self._update_system_prompt_with_tools()
             return
 
         if isinstance(frame, TextFrame):
-            print(f"🤖 LLM received: \"{frame.text}\"")
+            logger.info(f"🤖 LLM received: \"{frame.text}\"")
             self._context.append({"role": "user", "content": frame.text})
             
             await self.push_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
@@ -97,13 +120,24 @@ class MLXLLMService(AIService):
                     
                     # Generation Loop
                     tool_call_buffer = ""
+                    
+                    # Profile LLM
+                    from services.metrics_service import MetricsService
+                    metrics = MetricsService.get_instance()
+                    metrics.log_metric("llm_start")
+                    first_token_recvd = False
+                    
                     for response in generate():
+                        if not first_token_recvd:
+                            metrics.log_metric("llm_first_token")
+                            first_token_recvd = True
+                            
                         text_chunk = response.text
                         full_response += text_chunk
                         tool_call_buffer += text_chunk
                         
                         # Debug
-                        # print(f"Chunk: {text_chunk}, Buffer: {tool_call_buffer}")
+                        # logger.debug(f"Chunk: {text_chunk}, Buffer: {tool_call_buffer}")
 
                         # Heuristic: If buffer contains '[', it might be a tool call.
                         # We hold emission until we are sure.
@@ -115,11 +149,11 @@ class MLXLLMService(AIService):
                                 # Emit any text before it
                                 pre_text = tool_call_buffer[:match.start()]
                                 if pre_text:
-                                    print(f"📤 LLM pushing pre-tool text: \"{pre_text}\"")
+                                    logger.info(f"📤 LLM pushing pre-tool text: \"{pre_text}\"")
                                     await self.push_frame(TextFrame(pre_text), FrameDirection.DOWNSTREAM)
                                 
                                 # Break loop to execute tool (suppressing the tool call text from output)
-                                print(f"🛑 Suppressed tool call text: {match.group(0)}")
+                                logger.info(f"🛑 Suppressed tool call text: {match.group(0)}")
                                 break
                             
                             # If we implement partial flushing:
@@ -136,11 +170,13 @@ class MLXLLMService(AIService):
                                 
                         else:
                             # No brackets, safe to emit
-                            # print(f"📤 LLM pushing chunk: \"{tool_call_buffer}\"")
+                            # logger.info(f"📤 LLM pushing chunk: \"{tool_call_buffer}\"")
                             await self.push_frame(TextFrame(tool_call_buffer), FrameDirection.DOWNSTREAM)
                             tool_call_buffer = ""
                             
                         await asyncio.sleep(0)
+                        
+                    metrics.log_metric("llm_end")
                             
                     # Post-generation check for tool call
                     # Pattern: [TOOL: name({json_args})]
@@ -150,7 +186,7 @@ class MLXLLMService(AIService):
                     if match:
                         func_name = match.group(1)
                         args_str = match.group(2)
-                        print(f"🔎 Detected Tool Call: {func_name} with args {args_str}")
+                        logger.info(f"🔎 Detected Tool Call: {func_name} with args {args_str}")
                         
                         if func_name in self._functions:
                             try:
@@ -164,7 +200,7 @@ class MLXLLMService(AIService):
                                     self, 
                                     None
                                 )
-                                print(f"🔬 Tool Result: {tool_result}")
+                                logger.info(f"🔬 Tool Result: {tool_result}")
                                 
                                 # Add interaction to context
                                 self._context.append({"role": "assistant", "content": full_response})
@@ -175,21 +211,21 @@ class MLXLLMService(AIService):
                                 continue 
                                 
                             except Exception as e:
-                                print(f"❌ Tool Execution Error: {e}")
+                                logger.error(f"❌ Tool Execution Error: {e}")
                                 # continue generation or stop?
                         else:
-                            print(f"⚠️ Unknown tool: {func_name}")
+                            logger.warning(f"⚠️ Unknown tool: {func_name}")
 
                     # If no tool call found, we are done
                     if not tool_call_found:
                         self._context.append({"role": "assistant", "content": full_response})
-                        print(f"💬 LLM response: \"{full_response}\"")
+                        logger.info(f"💬 LLM response: \"{full_response}\"")
                         break
                 
                 await self.push_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
                 
             except Exception as e:
-                print(f"LLM Error: {e}")
+                logger.error(f"LLM Error: {e}")
                 await self.push_frame(ErrorFrame(f"LLM Error: {e}"), FrameDirection.DOWNSTREAM)
         else:
             await self.push_frame(frame, direction)

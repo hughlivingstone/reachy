@@ -5,6 +5,7 @@ Drops microphone frames if the bot is currently speaking.
 
 from pipecat.frames.frames import AudioRawFrame, Frame
 from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
+from loguru import logger
 
 class AECService(FrameProcessor):
     """
@@ -24,7 +25,7 @@ class AECService(FrameProcessor):
         super().__init__(**kwargs)
         AECService._instance = self
         self._FrameProcessor__started = True
-        print("✅ AECService initialized (Hard Mute Mode)")
+        logger.info("✅ AECService initialized (Hard Mute Mode)")
     
     def _is_bot_speaking(self):
         """Check if the bot is currently playing audio."""

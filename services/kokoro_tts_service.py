@@ -106,6 +106,11 @@ class KokoroTTSService(AIService):
         try:
             print(f"Synthesizing: \"{text}\"")
             
+            # Profile TTS
+            from services.metrics_service import MetricsService
+            metrics = MetricsService.get_instance()
+            metrics.log_metric_once("tts_start")
+            
             # Use asyncio.to_thread for blocking call
             audio, sample_rate = await asyncio.to_thread(
                 self._kokoro.create,
@@ -142,6 +147,10 @@ class KokoroTTSService(AIService):
             print(f"🔊 Streaming {len(audio_int16)} samples in {chunk_size_samples} sample chunks...")
             
             for i in range(0, len(audio_bytes), chunk_size_bytes):
+                # Log first audio ready
+                if i == 0:
+                    metrics.log_metric_once("tts_first_audio")
+
                 chunk = audio_bytes[i:i + chunk_size_bytes]
                 if not chunk: break
                 

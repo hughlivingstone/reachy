@@ -11,6 +11,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADState
+from loguru import logger
 
 class VADService(FrameProcessor):
     """
@@ -42,7 +43,7 @@ class VADService(FrameProcessor):
         # Force started
         self._FrameProcessor__started = True
         
-        print(f"✅ VADService initialized (Stop: {stop_debounce_ms}ms, Start Guard: {start_debounce_ms}ms)")
+        logger.info(f"✅ VADService initialized (Stop: {stop_debounce_ms}ms, Start Guard: {start_debounce_ms}ms)")
 
     def _is_bot_speaking(self):
         """Check if the bot is currently playing audio."""
@@ -57,11 +58,18 @@ class VADService(FrameProcessor):
 
     async def _handle_state_change(self, new_state: VADState, direction: FrameDirection):
         if new_state == VADState.SPEAKING:
-            print("🎤 User started speaking (detected by standalone VAD)")
+            logger.info("🎤 User started speaking (detected by standalone VAD)")
             await self.push_frame(VADUserStartedSpeakingFrame(), direction)
             await self.push_frame(UserStartedSpeakingFrame(), direction)
         elif new_state == VADState.QUIET:
-            print("🎤 User stopped speaking (detected by standalone VAD)")
+            logger.info("🎤 User stopped speaking (detected by standalone VAD)")
+            # Start profiling interaction
+            try:
+                from services.metrics_service import MetricsService
+                MetricsService.get_instance().start_interaction()
+            except Exception as e:
+                logger.error(f"Failed to start metrics: {e}")
+
             await self.push_frame(VADUserStoppedSpeakingFrame(), direction)
             await self.push_frame(UserStoppedSpeakingFrame(), direction)
         self._state = new_state

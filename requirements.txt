@@ -5,9 +5,10 @@ mlx
 mlx-whisper
 mlx-lm
 kokoro-onnx
+daily-python
+python-dotenv
+aiohttp
+geopy
 websockets
 soundfile
 numpy
-
-
-

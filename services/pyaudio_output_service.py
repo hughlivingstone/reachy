@@ -5,6 +5,7 @@ import queue
 import time
 from pipecat.frames.frames import AudioRawFrame, Frame, StartFrame, EndFrame, CancelFrame, StartInterruptionFrame, UserStartedSpeakingFrame
 from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
+from loguru import logger
 
 class PyAudioOutputService(FrameProcessor):
     # Class variable for echo suppression - accessible from other services
@@ -35,7 +36,7 @@ class PyAudioOutputService(FrameProcessor):
         
         # Force started flag to True to bypass "not started" frame dropping
         self._FrameProcessor__started = True
-        print(f"✅ PyAudioOutputService initialized for device {self._device_index}")
+        logger.info(f"✅ PyAudioOutputService initialized for device {self._device_index}")
     
     @property
     def is_speaking(self) -> bool:
@@ -59,7 +60,7 @@ class PyAudioOutputService(FrameProcessor):
             except queue.Empty:
                 break
         if cleared > 0:
-            print(f"🗑️ Cleared {cleared} audio chunks from queue")
+            logger.debug(f"🗑️ Cleared {cleared} audio chunks from queue")
 
     def _audio_writer_thread(self):
         """Background thread that writes audio to PyAudio stream."""
@@ -74,6 +75,13 @@ class PyAudioOutputService(FrameProcessor):
                     with self._speaking_lock:
                         self._is_speaking = True
                     self._stream.write(audio_data)
+                    
+                    # Profile Output Latency
+                    from services.metrics_service import MetricsService
+                    metrics = MetricsService.get_instance()
+                    metrics.log_metric_once("audio_output_start")
+                    metrics.report() # Will print only once per interaction
+
                     with self._speaking_lock:
                         self._last_audio_time = time.time()
                     
@@ -95,10 +103,10 @@ class PyAudioOutputService(FrameProcessor):
                     self._is_speaking = False
                 continue
             except Exception as e:
-                print(f"❌ Audio writer thread error: {e}")
+                logger.error(f"❌ Audio writer thread error: {e}")
 
     async def _start_stream(self):
-        print(f"🎬 Initializing PyAudio stream: {self._sample_rate}Hz, {self._channels} channels, device {self._device_index}")
+        logger.info(f"🎬 Initializing PyAudio stream: {self._sample_rate}Hz, {self._channels} channels, device {self._device_index}")
         if self._stream:
             return  # Already open
         
@@ -120,13 +128,13 @@ class PyAudioOutputService(FrameProcessor):
             self._audio_thread = threading.Thread(target=self._audio_writer_thread, daemon=True)
             self._audio_thread.start()
             
-            print("✅ PyAudio stream opened successfully")
+            logger.info("✅ PyAudio stream opened successfully")
         except Exception as e:
-            print(f"❌ Failed to open PyAudio stream: {e}")
+            logger.error(f"❌ Failed to open PyAudio stream: {e}")
             self._stream = None
 
     async def _stop_stream(self):
-        print("🛑 Closing PyAudio stream")
+        logger.info("🛑 Closing PyAudio stream")
         
         # Stop the background thread
         self._running = False
@@ -145,19 +153,19 @@ class PyAudioOutputService(FrameProcessor):
                 self._stream.stop_stream()
                 self._stream.close()
             except Exception as e:
-                print(f"⚠️ Error closing stream: {e}")
+                logger.warning(f"⚠️ Error closing stream: {e}")
             self._stream = None
         if self._pyaudio:
             try:
                 self._pyaudio.terminate()
             except Exception as e:
-                print(f"⚠️ Error terminating PyAudio: {e}")
+                logger.warning(f"⚠️ Error terminating PyAudio: {e}")
             self._pyaudio = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         # Log all frames except AudioRawFrame for debugging flow
         if not isinstance(frame, AudioRawFrame):
-            print(f"DEBUG: PyAudioOutputService received {type(frame).__name__}")
+            logger.debug(f"DEBUG: PyAudioOutputService received {type(frame).__name__}")
         
         await super().process_frame(frame, direction)
 
@@ -169,7 +177,7 @@ class PyAudioOutputService(FrameProcessor):
              type(frame).__name__ == "UserSpeakingFrame":
             # User interrupted or pipeline canceled - clear the audio queue so bot stops speaking
             self._clear_audio_queue()
-            print(f"🛑 Interrupted ({type(frame).__name__})! Clearing audio queue.")
+            logger.warning(f"🛑 Interrupted ({type(frame).__name__})! Clearing audio queue.")
         elif isinstance(frame, AudioRawFrame):
             self._frame_count += 1
             
@@ -182,14 +190,14 @@ class PyAudioOutputService(FrameProcessor):
                 return
             
             if not self._stream:
-                print("⚠️ PyAudioOutputService: StartFrame missed, auto-initializing stream...")
+                logger.warning("⚠️ PyAudioOutputService: StartFrame missed, auto-initializing stream...")
                 await self._start_stream()
                 
             if self._stream and self._running:
                 try:
                     self._tts_frame_count += 1
                     if self._tts_frame_count % 50 == 0:
-                        print(f"DEBUG: Writing TTS audio chunk (total: {self._tts_frame_count})")
+                        logger.debug(f"DEBUG: Writing TTS audio chunk (total: {self._tts_frame_count})")
                     
                     # Copy the audio bytes and queue for background thread
                     audio_data = bytes(frame.audio)
@@ -197,10 +205,10 @@ class PyAudioOutputService(FrameProcessor):
                     try:
                         self._audio_queue.put(audio_data, timeout=0.1)
                     except queue.Full:
-                        print("⚠️ Audio queue full, dropping frame")
+                        logger.warning("⚠️ Audio queue full, dropping frame")
                     
                 except Exception as e:
-                    print(f"❌ PyAudio playback error: {e}")
+                    logger.error(f"❌ PyAudio playback error: {e}")
         
         # Always push downstream
         await self.push_frame(frame, direction)

@@ -19,11 +19,54 @@ from services.kokoro_tts_service import KokoroTTSService
 from services.pyaudio_output_service import PyAudioOutputService
 from services.aec_service import AECService
 
+import aiohttp
+from geopy.geocoders import Nominatim
+from loguru import logger
+
 # Tool definitions
 async def get_weather(function_name, tool_call_id, args, llm_service, context):
     location = args.get("location", "Unknown")
-    print(f"🌡️ Tool execution: get_weather for {location}")
-    return f"The weather in {location} is sunny and 72 degrees."
+    logger.info(f"🌡️ Tool execution: get_weather for {location}")
+    
+    try:
+        # 1. Geocoding
+        # We need to run geopy in a thread because it's synchronous
+        geolocator = Nominatim(user_agent="reachy_bot_1.0")
+        location_data = await asyncio.to_thread(geolocator.geocode, location)
+        
+        if not location_data:
+            return f"Sorry, I couldn't find the location {location}."
+            
+        lat = location_data.latitude
+        lon = location_data.longitude
+        
+        # 2. Open-Meteo API Call
+        url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,wind_speed_10m"
+        
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as response:
+                if response.status != 200:
+                    return f"Sorry, I couldn't get weather data (API Status: {response.status})."
+                
+                data = await response.json()
+                current = data.get("current", {})
+                temp = current.get("temperature_2m", "unknown")
+                wind = current.get("wind_speed_10m", "unknown")
+                code = current.get("weather_code", 0)
+                
+                # Simple weather code mapping (WMO code)
+                weather_desc = "Clear sky"
+                if code in [1, 2, 3]: weather_desc = "Partly cloudy"
+                elif code in [45, 48]: weather_desc = "Foggy"
+                elif code in [51, 53, 55, 61, 63, 65, 80, 81, 82]: weather_desc = "Rainy"
+                elif code in [71, 73, 75, 77, 85, 86]: weather_desc = "Snowy"
+                elif code in [95, 96, 99]: weather_desc = "Thunderstorm"
+                
+                return f"Current weather in {location}: {temp}°C, {weather_desc}, Wind {wind} km/h."
+                
+    except Exception as e:
+        logger.error(f"❌ Weather Tool Error: {e}")
+        return f"Error getting weather: {e}"
 
 tools = [
     {
@@ -46,10 +89,14 @@ tools = [
 ]
 
 async def main():
+    # Configure Loguru
+    logger.remove()
+    logger.add(sys.stderr, format="<green>{time:HH:mm:ss.SSS}</green> | <level>{message}</level>")
+    
     # MacBook Pro Speakers prefer 48kHz
     SAMPLE_RATE = 48000 
     
-    print("Initializing Services...")
+    logger.info("Initializing Services...")
     # AEC Service now implements "Hard Mute"
     aec_service = AECService()  
     
@@ -68,7 +115,7 @@ async def main():
         device_index=2 # MacBook Pro Speakers
     )
     
-    print("Initializing Transport...")
+    logger.info("Initializing Transport...")
     transport = LocalAudioTransport(
         params=LocalAudioTransportParams(
             audio_out_sample_rate=SAMPLE_RATE, 
@@ -107,12 +154,12 @@ async def main():
 
     runner = PipelineRunner()
 
-    print("Starting Voice Bot... Press Ctrl+C to exit.")
+    logger.info("Starting Voice Bot... Press Ctrl+C to exit.")
     
     # Set up signal handler
     loop = asyncio.get_event_loop()
     def signal_handler():
-        print("\n🛑 Shutting down...")
+        logger.warning("🛑 Shutting down...")
         asyncio.create_task(task.queue_frame(EndFrame()))
     
     try:
@@ -126,13 +173,13 @@ async def main():
     try:
         await runner.run(task)
     except KeyboardInterrupt:
-        print("\n🛑 Interrupted, shutting down...")
+        logger.warning("🛑 Interrupted, shutting down...")
     finally:
-        print("Cleanup complete.")
+        logger.info("Cleanup complete.")
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n👋 Goodbye!")
+        logger.info("👋 Goodbye!")
         sys.exit(0)

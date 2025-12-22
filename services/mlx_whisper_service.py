@@ -16,6 +16,7 @@ from pipecat.processors.frame_processor import FrameDirection
 import collections
 import mlx_whisper
 import numpy as np
+from loguru import logger
 
 # Global lock for Metal access
 metal_lock = asyncio.Lock()
@@ -41,7 +42,7 @@ class MLXWhisperService(AIService):
         self._bot_was_speaking_at_start = False
         # Force started to avoid errors during initialization
         self._FrameProcessor__started = True
-        print(f"Initializing MLX Whisper with model: {self._model}")
+        logger.info(f"Initializing MLX Whisper with model: {self._model}")
 
     def _is_bot_speaking(self) -> bool:
         """Check if the bot is currently speaking (for echo suppression)."""
@@ -76,10 +77,10 @@ class MLXWhisperService(AIService):
             if self._preroll_buffer:
                 for chunk in self._preroll_buffer:
                     self._audio_buffer.extend(chunk)
-                print(f"🔄 Prepended {len(self._preroll_buffer)} chunks of pre-roll audio")
+                logger.debug(f"🔄 Prepended {len(self._preroll_buffer)} chunks of pre-roll audio")
             
             self._is_speaking = True
-            print("🎙️ Listening...")
+            logger.info("🎙️ Listening...")
             
         elif isinstance(frame, UserStoppedSpeakingFrame):
             # User stopped speaking - transcribe accumulated audio
@@ -111,7 +112,7 @@ class MLXWhisperService(AIService):
         
         # Calculate audio duration for logging
         audio_duration = len(audio_bytes) / (self._sample_rate * 2)  # 16-bit = 2 bytes per sample
-        print(f"🎤 Processing {audio_duration:.1f}s of speech...")
+        logger.info(f"🎤 Processing {audio_duration:.1f}s of speech...")
 
         try:
             # Convert bytes to float32 numpy array normalized to [-1, 1]
@@ -120,6 +121,9 @@ class MLXWhisperService(AIService):
             # Use Metal GPU for faster transcription (smaller model should avoid crash)
             # Transcribe
             # Transcribe
+            from services.metrics_service import MetricsService
+            MetricsService.get_instance().log_metric("stt_start")
+            
             async with metal_lock:
                 result = await asyncio.to_thread(
                     mlx_whisper.transcribe,
@@ -127,11 +131,13 @@ class MLXWhisperService(AIService):
                     path_or_hf_repo=self._model
                 )
             
+            MetricsService.get_instance().log_metric("stt_end")
+            
             text = result.get("text", "").strip()
             if text:
-                print(f"📝 You said: \"{text}\"")
+                logger.info(f"📝 You said: \"{text}\"")
                 await self.push_frame(TextFrame(text), direction)
                 
         except Exception as e:
-            print(f"❌ STT Error: {e}")
+            logger.error(f"❌ STT Error: {e}")
             await self.push_frame(ErrorFrame(f"STT Error: {e}"), direction)
