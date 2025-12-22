@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.services.ai_service import AIService
 from pipecat.processors.frame_processor import FrameDirection
+import collections
 import mlx_whisper
 import numpy as np
 
@@ -32,6 +33,8 @@ class MLXWhisperService(AIService):
         super().__init__(**kwargs)
         self._model = model
         self._audio_buffer = bytearray()
+        # Pre-roll buffer to capture start of speech (0.5s @ ~30ms frames -> ~16 frames)
+        self._preroll_buffer = collections.deque(maxlen=20)
         self._is_speaking = False
         self._sample_rate = 16000
         # Echo suppression tracking
@@ -69,6 +72,12 @@ class MLXWhisperService(AIService):
         if isinstance(frame, UserStartedSpeakingFrame):
             # User started speaking - clear buffer and start collecting
             self._audio_buffer.clear()
+            # Prepend pre-roll audio to capture the start of the word
+            if self._preroll_buffer:
+                for chunk in self._preroll_buffer:
+                    self._audio_buffer.extend(chunk)
+                print(f"🔄 Prepended {len(self._preroll_buffer)} chunks of pre-roll audio")
+            
             self._is_speaking = True
             print("🎙️ Listening...")
             
@@ -79,6 +88,9 @@ class MLXWhisperService(AIService):
                 await self._transcribe_buffer(direction)
             
         elif isinstance(frame, AudioRawFrame):
+            # Always update pre-roll buffer
+            self._preroll_buffer.append(frame.audio)
+            
             # Accumulate audio while user is speaking
             if self._is_speaking:
                 self._audio_buffer.extend(frame.audio)

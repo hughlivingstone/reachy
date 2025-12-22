@@ -9,7 +9,8 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame, 
     ErrorFrame,
     StartFrame,
-    EndFrame
+    EndFrame,
+    LLMSetToolsFrame
 )
 from pipecat.services.ai_service import AIService
 from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext # Can use for context management or just raw list
@@ -29,9 +30,21 @@ class MLXLLMService(AIService):
         
         self._system_prompt = "You are a helpful voice assistant. Answer in one short sentence."
         self._context = [{"role": "system", "content": self._system_prompt}]
+        self._tools = [] # List of tool definitions (JSON schemas)
+        self._functions = {} # Registry of executable functions
+
+    def register_function(self, function_name, callback, start_callback=None):
+        """Register a function to be called by the LLM."""
+        self._functions[function_name] = callback
+        print(f"✅ Registered function: {function_name}")
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
+
+        if isinstance(frame, LLMSetToolsFrame):
+            self._tools = frame.tools
+            print(f"🛠️ LLM Tools set: {[t['function']['name'] for t in self._tools]}")
+            return
 
         if isinstance(frame, TextFrame):
             print(f"🤖 LLM received: \"{frame.text}\"")

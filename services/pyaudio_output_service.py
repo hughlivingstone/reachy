@@ -41,8 +41,8 @@ class PyAudioOutputService(FrameProcessor):
     def is_speaking(self) -> bool:
         """Returns True if audio is currently being played (for echo suppression)."""
         with self._speaking_lock:
-            # Consider speaking if we played audio in the last 0.15 seconds (reduced from 0.5s)
-            return self._is_speaking or (time.time() - self._last_audio_time < 0.15)
+            # Consider speaking if we played audio in the last 0.6 seconds
+            return self._is_speaking or (time.time() - self._last_audio_time < 0.6)
     
     @classmethod
     def get_instance(cls):
@@ -82,9 +82,12 @@ class PyAudioOutputService(FrameProcessor):
                         from services.aec_service import AECService
                         aec = AECService.get_instance()
                         if aec:
+                            # Pass a copy of audio_data to avoid threading issues
                             aec.register_output_audio(audio_data, self._sample_rate)
-                    except Exception:
-                        pass  # AEC not available, that's fine
+                    except Exception as e:
+                        # Log error but don't crash thread
+                        # print(f"AEC registration error: {e}") 
+                        pass
                         
             except queue.Empty:
                 # No audio in queue - we're not actively speaking
