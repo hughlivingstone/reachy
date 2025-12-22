@@ -43,9 +43,10 @@ class AECService(FrameProcessor):
         if isinstance(frame, AudioRawFrame):
             # Check if bot is speaking
             if self._is_bot_speaking():
-                # Drop frame (Mute)
-                # print("🔇 Muting mic (Bot speaking)") # Commented out to reduce noise, but proven logic
-                return 
-
-        # Push frame onward if not muted
+                # Replace with silence (zeros) to keep pipeline alive but kill echo
+                silence = bytes(len(frame.audio))
+                frame = AudioRawFrame(audio=silence, sample_rate=frame.sample_rate, num_channels=frame.num_channels)
+                # print("🔇 Muting mic (Bot speaking) - Sending Silence") 
+                
+        # Push frame onward (original or silence)
         await self.push_frame(frame, direction)

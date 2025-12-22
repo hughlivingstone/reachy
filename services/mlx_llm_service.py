@@ -1,5 +1,7 @@
 
 import asyncio
+import re
+import json
 from typing import AsyncGenerator, List, Optional
 
 from pipecat.frames.frames import (
@@ -13,30 +15,47 @@ from pipecat.frames.frames import (
     LLMSetToolsFrame
 )
 from pipecat.services.ai_service import AIService
-from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext # Can use for context management or just raw list
+from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext 
 from mlx_lm import load, stream_generate
-
 from pipecat.processors.frame_processor import FrameDirection
 
 class MLXLLMService(AIService):
     def __init__(self, model_path: str = "introvoyz041/Qwen3-8B-NotSure-qx86-hi-mlx-mlx-4Bit", **kwargs):
         super().__init__(**kwargs)
         self._model_path = model_path
-        # Force started to avoid errors
         self._FrameProcessor__started = True
         print(f"Loading LLM: {self._model_path}")
         self._model, self._tokenizer = load(self._model_path)
         print("LLM Loaded.")
         
-        self._system_prompt = "You are a helpful voice assistant. Answer in one short sentence."
+        self._base_system_prompt = "You are a helpful voice assistant. Answer in one short sentence."
+        self._system_prompt = self._base_system_prompt
         self._context = [{"role": "system", "content": self._system_prompt}]
-        self._tools = [] # List of tool definitions (JSON schemas)
-        self._functions = {} # Registry of executable functions
+        self._tools = [] 
+        self._functions = {} 
 
     def register_function(self, function_name, callback, start_callback=None):
         """Register a function to be called by the LLM."""
         self._functions[function_name] = callback
         print(f"✅ Registered function: {function_name}")
+
+    def _update_system_prompt_with_tools(self):
+        """Inject tool definitions into the system prompt."""
+        if not self._tools:
+            self._system_prompt = self._base_system_prompt
+            return
+
+        tools_json = json.dumps([t['function'] for t in self._tools], indent=2)
+        instruction = (
+            f"\nYou have access to the following tools:\n{tools_json}\n"
+            "To use a tool, you MUST output strictly in this format: [TOOL: function_name(arguments_dict_json)]\n"
+            "Example: [TOOL: get_weather({\"location\": " + '"London"})]\n'
+            "After you receive the tool result, answer the user's question naturally."
+        )
+        self._system_prompt = self._base_system_prompt + instruction
+        # Update the system message in context
+        if self._context and self._context[0]["role"] == "system":
+            self._context[0]["content"] = self._system_prompt
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -44,71 +63,134 @@ class MLXLLMService(AIService):
         if isinstance(frame, LLMSetToolsFrame):
             self._tools = frame.tools
             print(f"🛠️ LLM Tools set: {[t['function']['name'] for t in self._tools]}")
+            self._update_system_prompt_with_tools()
             return
 
         if isinstance(frame, TextFrame):
             print(f"🤖 LLM received: \"{frame.text}\"")
-            # 1. Add user input to context
             self._context.append({"role": "user", "content": frame.text})
             
-            # 2. Emit start of LLM response  
             await self.push_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
             
-            # 3. Generate response
             try:
-                # Apply chat template
-                prompt = self._tokenizer.apply_chat_template(
-                    self._context, 
-                    tokenize=False, 
-                    add_generation_prompt=True,
-                    enable_thinking=False
-                )
-                
-                # We need to run synchronous generator in a thread or just iterate if fast enough?
-                # mlx_lm stream_generate is a generator. We can't await it directly if it's not async.
-                # But MLX generation on Apple Silicon is fast. However, blocking the loop is bad.
-                # Pipecat recommends running blocking inference in a thread.
-                # But stream_generate yields tokens.
-                
-                # Helper to run generation
-                full_response = ""
-                
-                # Stream generation wrapper
-                def generate():
-                    return stream_generate(
-                        self._model, 
-                        self._tokenizer, 
-                        prompt, 
-                        max_tokens=512
+                # Loop to handle potential multiple tool calls (or just one for now)
+                max_turns = 3
+                for turn in range(max_turns):
+                    prompt = self._tokenizer.apply_chat_template(
+                        self._context, 
+                        tokenize=False, 
+                        add_generation_prompt=True,
+                        enable_thinking=False
                     )
+                    
+                    full_response = ""
+                    
+                    def generate():
+                        return stream_generate(
+                            self._model, 
+                            self._tokenizer, 
+                            prompt, 
+                            max_tokens=512
+                        )
+                    
+                    tool_call_found = False
+                    
+                    # Generation Loop
+                    tool_call_buffer = ""
+                    for response in generate():
+                        text_chunk = response.text
+                        full_response += text_chunk
+                        tool_call_buffer += text_chunk
+                        
+                        # Debug
+                        # print(f"Chunk: {text_chunk}, Buffer: {tool_call_buffer}")
 
-                # Iterate through generator in a way that doesn't block the loop entirely?
-                # Or just iterate. MLX is efficient.
-                # For proper async, ideally we'd use run_in_executor for the whole loop, 
-                # but we need to verify if we can yield back to the loop. 
-                # Since we can't yield from executor easily, we might just block a bit per token.
-                # Given Step 3 instructions: "Implement run_llm method... yield strings".
-                
-                for response in generate():
-                    text_chunk = response.text
-                    full_response += text_chunk
-                    if text_chunk:
-                         print(f"📤 LLM pushing chunk: \"{text_chunk}\"")
-                         await self.push_frame(TextFrame(text_chunk), FrameDirection.DOWNSTREAM)
-                         # Small sleep to allow other tasks to run if generation is CPU heavy
-                         await asyncio.sleep(0)  
+                        # Heuristic: If buffer contains '[', it might be a tool call.
+                        # We hold emission until we are sure.
+                        if "[" in tool_call_buffer:
+                            # Check for complete tool call
+                            match = re.search(r"\[TOOL:\s*(\w+)\((.*?)\)\]", tool_call_buffer, re.DOTALL)
+                            if match:
+                                # Found valid tool call!
+                                # Emit any text before it
+                                pre_text = tool_call_buffer[:match.start()]
+                                if pre_text:
+                                    print(f"📤 LLM pushing pre-tool text: \"{pre_text}\"")
+                                    await self.push_frame(TextFrame(pre_text), FrameDirection.DOWNSTREAM)
+                                
+                                # Break loop to execute tool (suppressing the tool call text from output)
+                                print(f"🛑 Suppressed tool call text: {match.group(0)}")
+                                break
+                            
+                            # If we implement partial flushing:
+                            # If "]" is present but NO tool call matched, it's just brackets in text.
+                            # Verify if it *could* still be a tool call (e.g. nested brackets? unlikely).
+                            if "]" in tool_call_buffer and "[TOOL:" not in tool_call_buffer:
+                                await self.push_frame(TextFrame(tool_call_buffer), FrameDirection.DOWNSTREAM)
+                                tool_call_buffer = ""
+                            
+                            # Safety: If buffer grows huge without detecting tool, flush it.
+                            if len(tool_call_buffer) > 200:
+                                await self.push_frame(TextFrame(tool_call_buffer), FrameDirection.DOWNSTREAM)
+                                tool_call_buffer = ""
+                                
+                        else:
+                            # No brackets, safe to emit
+                            # print(f"📤 LLM pushing chunk: \"{tool_call_buffer}\"")
+                            await self.push_frame(TextFrame(tool_call_buffer), FrameDirection.DOWNSTREAM)
+                            tool_call_buffer = ""
+                            
+                        await asyncio.sleep(0)
+                            
+                    # Post-generation check for tool call
+                    # Pattern: [TOOL: name({json_args})]
+                    # We look for the LAST occurrence
+                    match = re.search(r"\[TOOL:\s*(\w+)\((.*?)\)\]", full_response, re.DOTALL)
+                    
+                    if match:
+                        func_name = match.group(1)
+                        args_str = match.group(2)
+                        print(f"🔎 Detected Tool Call: {func_name} with args {args_str}")
+                        
+                        if func_name in self._functions:
+                            try:
+                                args = json.loads(args_str)
+                                # Execute Tool
+                                # Pass minimal context as existing handlers might expect
+                                tool_result = await self._functions[func_name](
+                                    func_name, 
+                                    "call_id", 
+                                    args, 
+                                    self, 
+                                    None
+                                )
+                                print(f"🔬 Tool Result: {tool_result}")
+                                
+                                # Add interaction to context
+                                self._context.append({"role": "assistant", "content": full_response})
+                                self._context.append({"role": "user", "content": f"Tool Output: {tool_result}"})
+                                
+                                # Loop back to generate response to the tool output
+                                tool_call_found = True
+                                continue 
+                                
+                            except Exception as e:
+                                print(f"❌ Tool Execution Error: {e}")
+                                # continue generation or stop?
+                        else:
+                            print(f"⚠️ Unknown tool: {func_name}")
 
-                # 4. Add assistant response to context
-                self._context.append({"role": "assistant", "content": full_response})
-                print(f"💬 LLM response: \"{full_response}\"")
+                    # If no tool call found, we are done
+                    if not tool_call_found:
+                        self._context.append({"role": "assistant", "content": full_response})
+                        print(f"💬 LLM response: \"{full_response}\"")
+                        break
                 
-                # 5. Emit end of response
                 await self.push_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
                 
             except Exception as e:
                 print(f"LLM Error: {e}")
                 await self.push_frame(ErrorFrame(f"LLM Error: {e}"), FrameDirection.DOWNSTREAM)
         else:
-            # Pass all other frames (StartFrame, EndFrame, etc.) downstream
             await self.push_frame(frame, direction)
 
