@@ -4,6 +4,7 @@ pyaudio
 mlx
 mlx-whisper
 mlx-lm
+mlx-vlm
 kokoro-onnx
 daily-python
 python-dotenv
@@ -12,3 +13,6 @@ geopy
 websockets
 soundfile
 numpy
+opencv-python
+Pillow
+ddgs

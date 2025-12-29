@@ -18,10 +18,14 @@ from services.mlx_llm_service import MLXLLMService
 from services.kokoro_tts_service import KokoroTTSService
 from services.pyaudio_output_service import PyAudioOutputService
 from services.aec_service import AECService
+# from services.smol_vlm_service import SmolVLMService
+# from services.video_capture_service import VideoCaptureService
 
 import aiohttp
 from geopy.geocoders import Nominatim
 from loguru import logger
+from ddgs import DDGS
+import os
 
 # Tool definitions
 async def get_weather(function_name, tool_call_id, args, llm_service, context):
@@ -68,7 +72,271 @@ async def get_weather(function_name, tool_call_id, args, llm_service, context):
         logger.error(f"❌ Weather Tool Error: {e}")
         return f"Error getting weather: {e}"
 
+async def get_web_search(function_name, tool_call_id, args, llm_service, context):
+    query = args.get("query", "")
+    logger.info(f"🔍 Web Search Tool: '{query}'")
+    
+    try:
+        # Run in thread to avoid blocking
+        def perform_search():
+            # Hybrid search: Get a mix of general text and news
+            # This helps cover both "What is the capital of France?" and "Latest election results"
+            results = []
+            
+            # 1. News Search (Prioritize for recent topics)
+            try:
+                news_res = list(DDGS().news(query, max_results=3))
+                for r in news_res:
+                    results.append(f"[NEWS] {r.get('title', '')}\nSnippet: {r.get('body', '') or r.get('url', '')}")
+            except Exception as e:
+                logger.warning(f"News search failed: {e}")
+
+            # 2. Text Search (General knowledge)
+            try:
+                # Limit text results if we have news
+                limit = 2 if results else 4
+                text_res = list(DDGS().text(query, max_results=limit))
+                for r in text_res:
+                    results.append(f"[WEB] {r.get('title', '')}\nSnippet: {r.get('body', '')}")
+            except Exception as e:
+                 logger.warning(f"Text search failed: {e}")
+                 
+            return results
+
+        results = await asyncio.to_thread(perform_search)
+        
+        if not results:
+            return "No results found."
+            
+        return "\n\n".join(results)
+        
+    except Exception as e:
+        logger.error(f"❌ Web Search Error: {e}")
+        return f"Error searching web: {e}"
+
+async def system_control(function_name, tool_call_id, args, llm_service, context):
+    action = args.get("action")
+    value = args.get("value")
+    logger.info(f"⚙️ System Control: {action} -> {value}")
+    
+    try:
+        if action == "set_volume":
+            # osascript volume is 0-100
+            try:
+                vol = int(value)
+                if vol < 0: vol = 0
+                if vol > 100: vol = 100
+            except:
+                return "Invalid volume value. Use 0-100."
+                
+            cmd = f"set volume output volume {vol}"
+            process = await asyncio.create_subprocess_shell(f'osascript -e "{cmd}"')
+            await process.communicate()
+            return f"Volume set to {vol}%"
+            
+        elif action == "mute":
+            # value should be boolean or string "true"/"false"
+            is_muted = str(value).lower() in ["true", "on", "yes", "1"]
+            mute_state = "true" if is_muted else "false"
+            cmd = f"set volume output muted {mute_state}"
+            process = await asyncio.create_subprocess_shell(f'osascript -e "{cmd}"')
+            await process.communicate()
+            return f"System muted: {is_muted}"
+            
+        return f"Unknown action: {action}"
+        
+    except Exception as e:
+        logger.error(f"❌ System Control Error: {e}")
+        return f"Error controlling system: {e}"
+
+async def timer_tool(function_name, tool_call_id, args, llm_service, context):
+    try:
+        seconds = int(args.get("seconds", 60))
+        message = args.get("message", "Timer is up!")
+        logger.info(f"⏲️ Setting timer for {seconds}s: {message}")
+        
+        async def timer_task():
+            await asyncio.sleep(seconds)
+            logger.info(f"⏰ Timer Fired: {message}")
+            try:
+                # Use 'say' for system-level notification
+                cmd = f'say "{message}"'
+                process = await asyncio.create_subprocess_shell(f'osascript -e \'{cmd}\'')
+                await process.communicate()
+            except Exception as e:
+                logger.error(f"Timer notification failed: {e}")
+
+        # Fire and forget
+        asyncio.create_task(timer_task())
+        return f"Timer set for {seconds} seconds."
+    except Exception as e:
+        logger.error(f"Timer Error: {e}")
+        return f"Error setting timer: {e}"
+
+async def memory_tool(function_name, tool_call_id, args, llm_service, context):
+    action = args.get("action")
+    content = args.get("content", "")
+    
+    file_path = "memories.txt"
+    
+    try:
+        if action == "save":
+            if not content: return "Content required to save."
+            # using standard open for simplicity as text is small
+            with open(file_path, "a") as f:
+                f.write(f"{content}\n")
+            logger.info(f"💾 Memory Saved: {content}")
+            return "Memory saved."
+            
+        elif action == "read":
+            if not os.path.exists(file_path):
+                return "No memories found."
+            with open(file_path, "r") as f:
+                memories = f.read()
+            return f"Current Memories:\n{memories}"
+            
+        return f"Unknown action: {action}"
+        
+    except Exception as e:
+        logger.error(f"❌ Memory Tool Error: {e}")
+        return f"Error accessing memory: {e}"
+
+async def clipboard_tool(function_name, tool_call_id, args, llm_service, context):
+    action = args.get("action")
+    content = args.get("content", "")
+    
+    try:
+        if action == "copy":
+            if not content: return "Content required to copy."
+            process = await asyncio.create_subprocess_shell(
+                'pbcopy', 
+                stdin=asyncio.subprocess.PIPE
+            )
+            await process.communicate(content.encode('utf-8'))
+            logger.info(f"📋 Copied to Clipboard: {content[:20]}...")
+            return "Copied to clipboard."
+            
+        elif action == "read":
+            process = await asyncio.create_subprocess_shell(
+                'pbpaste', 
+                stdout=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await process.communicate()
+            text = stdout.decode('utf-8').strip()
+            if not text: return "Clipboard is empty."
+            return f"Clipboard Content:\n{text}"
+            
+        return f"Unknown action: {action}"
+        
+    except Exception as e:
+        logger.error(f"❌ Clipboard Tool Error: {e}")
+        return f"Error accessing clipboard: {e}"
+
 tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_web_search",
+            "description": "Search the web for real-time information. Use this tool ONLY for questions about current events, news, or specific facts you do not know. Do NOT use for general knowledge or coding questions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The search query"
+                    }
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "system_control",
+            "description": "Control system settings like volume. Use 'set_volume' with 0-100, or 'mute' with true/false.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["set_volume", "mute"],
+                        "description": "The action to perform"
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "The value for the action (e.g. '50' for volume, 'true' for mute)"
+                    }
+                },
+                "required": ["action", "value"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "timer_tool",
+            "description": "Set a timer/alarm that will notify the user after a duration.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "seconds": {
+                        "type": "integer",
+                        "description": "Duration in seconds"
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message to speak when timer ends"
+                    }
+                },
+                "required": ["seconds"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clipboard_tool",
+            "description": "Read from or write to the system clipboard.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["copy", "read"],
+                        "description": "Action to perform"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Content to copy (required for 'copy')"
+                    }
+                },
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_tool",
+            "description": "Save or read memories/notes to a local file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["save", "read"],
+                        "description": "Action to perform"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Content to save (required for 'save')"
+                    }
+                },
+                "required": ["action"]
+            }
+        }
+    },
     {
         "type": "function",
         "function": {
@@ -102,9 +370,19 @@ async def main():
     
     stt_service = MLXWhisperService()
     llm_service = MLXLLMService()
+    # Replacing Standard LLM with SmolVLM
+    # llm_service = SmolVLMService()
+    
+    # video_service = VideoCaptureService()
+    # await video_service.start()
     
     # Register tools
     llm_service.register_function("get_weather", get_weather)
+    llm_service.register_function("get_web_search", get_web_search)
+    llm_service.register_function("system_control", system_control)
+    llm_service.register_function("timer_tool", timer_tool)
+    llm_service.register_function("memory_tool", memory_tool)
+    llm_service.register_function("clipboard_tool", clipboard_tool)
     
     tts_service = KokoroTTSService() 
     
@@ -138,9 +416,10 @@ async def main():
     pipeline = Pipeline([
         input_device,              # Mic Input
         aec_service,               # "Hard Mute" (Drops frames if bot speaking)
+        # video_service,             # Captures frames
         vad_service,               # VAD
         stt_service,               # STT
-        llm_service,               # LLM
+        llm_service,               # LLM 
         tts_service,               # TTS
         output_service,            # Speaker Output
     ])
