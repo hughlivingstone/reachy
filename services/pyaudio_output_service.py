@@ -3,9 +3,11 @@ import pyaudio
 import threading
 import queue
 import time
-from pipecat.frames.frames import AudioRawFrame, Frame, StartFrame, EndFrame, CancelFrame, StartInterruptionFrame, UserStartedSpeakingFrame
+import numpy as np
+from pipecat.frames.frames import AudioRawFrame, Frame, StartFrame, EndFrame, CancelFrame, StartInterruptionFrame, UserStartedSpeakingFrame, LLMFullResponseStartFrame
 from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
 from loguru import logger
+from services.audio_output_registry import set_output_service
 
 class PyAudioOutputService(FrameProcessor):
     # Class variable for echo suppression - accessible from other services
@@ -30,9 +32,11 @@ class PyAudioOutputService(FrameProcessor):
         self._is_speaking = False
         self._last_audio_time = 0
         self._speaking_lock = threading.Lock()
+        self._drop_audio = False
         
         # Store singleton reference for echo check
         PyAudioOutputService._instance = self
+        set_output_service(self)
         
         # Force started flag to True to bypass "not started" frame dropping
         self._FrameProcessor__started = True
@@ -44,6 +48,11 @@ class PyAudioOutputService(FrameProcessor):
         with self._speaking_lock:
             # Consider speaking if we played audio in the last 0.6 seconds
             return self._is_speaking or (time.time() - self._last_audio_time < 0.6)
+
+    @property
+    def last_audio_time(self) -> float:
+        with self._speaking_lock:
+            return self._last_audio_time
     
     @classmethod
     def get_instance(cls):
@@ -113,15 +122,69 @@ class PyAudioOutputService(FrameProcessor):
         try:
             if not self._pyaudio:
                 self._pyaudio = pyaudio.PyAudio()
-            
-            self._stream = self._pyaudio.open(
-                format=pyaudio.paInt16,
-                channels=self._channels,
-                rate=self._sample_rate,
-                output=True,
-                output_device_index=self._device_index,
-                frames_per_buffer=2048  # Larger buffer for smoother playback
-            )
+
+            device_index = self._device_index
+            device_info = None
+            if device_index is not None:
+                try:
+                    device_info = self._pyaudio.get_device_info_by_index(device_index)
+                    max_out_channels = int(device_info.get("maxOutputChannels", 0))
+                    if max_out_channels < 1:
+                        logger.warning(f"⚠️ Output device {device_index} has no output channels, using default device")
+                        device_index = None
+                        device_info = None
+                except Exception as e:
+                    logger.warning(f"⚠️ Failed to read device {device_index}: {e}, using default device")
+                    device_index = None
+                    device_info = None
+
+            default_rate = None
+            if device_info:
+                try:
+                    default_rate = int(device_info.get("defaultSampleRate", 0))
+                except Exception:
+                    default_rate = None
+
+            candidates = [(self._sample_rate, self._channels, device_index)]
+            if self._channels == 1:
+                candidates.append((self._sample_rate, 2, device_index))
+            if default_rate and default_rate != self._sample_rate:
+                candidates.append((default_rate, self._channels, device_index))
+                if self._channels == 1:
+                    candidates.append((default_rate, 2, device_index))
+
+            if device_index is not None:
+                candidates.append((self._sample_rate, self._channels, None))
+                if self._channels == 1:
+                    candidates.append((self._sample_rate, 2, None))
+                if default_rate and default_rate != self._sample_rate:
+                    candidates.append((default_rate, self._channels, None))
+                    if self._channels == 1:
+                        candidates.append((default_rate, 2, None))
+
+            last_error = None
+            for rate, channels, idx in candidates:
+                try:
+                    stream = self._pyaudio.open(
+                        format=pyaudio.paInt16,
+                        channels=channels,
+                        rate=rate,
+                        output=True,
+                        output_device_index=idx,
+                        frames_per_buffer=2048,  # Larger buffer for smoother playback
+                    )
+                    self._stream = stream
+                    self._sample_rate = rate
+                    self._channels = channels
+                    self._device_index = idx
+                    if channels != candidates[0][1] or rate != candidates[0][0] or idx != candidates[0][2]:
+                        logger.warning(f"⚠️ PyAudio stream opened with fallback: {rate}Hz, {channels} channels, device {idx}")
+                    break
+                except Exception as e:
+                    last_error = e
+
+            if not self._stream:
+                raise last_error if last_error else RuntimeError("Failed to open PyAudio stream")
             
             # Start background audio thread
             self._running = True
@@ -169,6 +232,10 @@ class PyAudioOutputService(FrameProcessor):
         
         await super().process_frame(frame, direction)
 
+        if isinstance(frame, LLMFullResponseStartFrame):
+            if self._drop_audio:
+                logger.info("🔊 PyAudio output unmuted for new response")
+            self._drop_audio = False
         if isinstance(frame, StartFrame):
             await self._start_stream()
         elif isinstance(frame, EndFrame):
@@ -176,11 +243,23 @@ class PyAudioOutputService(FrameProcessor):
         elif isinstance(frame, (CancelFrame, StartInterruptionFrame, UserStartedSpeakingFrame)) or \
              type(frame).__name__ == "UserSpeakingFrame":
             # User interrupted or pipeline canceled - clear the audio queue so bot stops speaking
+            self._drop_audio = True
+            with self._speaking_lock:
+                self._is_speaking = False
+                self._last_audio_time = 0
             self._clear_audio_queue()
             logger.warning(f"🛑 Interrupted ({type(frame).__name__})! Clearing audio queue.")
         elif isinstance(frame, AudioRawFrame):
             self._frame_count += 1
             
+            audio_source = getattr(frame, "audio_source", None)
+            if audio_source is not None and audio_source != "tts":
+                await self.push_frame(frame, direction)
+                return
+            if self._drop_audio:
+                await self.push_frame(frame, direction)
+                return
+
             # IMPORTANT: Filter out mic input audio!
             # TTS outputs at 48kHz, mic input is at 16kHz
             # Only play audio that matches our expected sample rate
@@ -201,6 +280,18 @@ class PyAudioOutputService(FrameProcessor):
                     
                     # Copy the audio bytes and queue for background thread
                     audio_data = bytes(frame.audio)
+                    if self._channels != frame.num_channels:
+                        audio_np = np.frombuffer(audio_data, dtype=np.int16)
+                        if frame.num_channels > 1:
+                            frames = audio_np.size // frame.num_channels
+                            if frames > 0:
+                                audio_np = audio_np[:frames * frame.num_channels]
+                                audio_np = audio_np.reshape(frames, frame.num_channels).mean(axis=1).astype(np.int16)
+                            else:
+                                audio_np = np.array([], dtype=np.int16)
+                        if self._channels > 1 and audio_np.size > 0:
+                            audio_np = np.tile(audio_np[:, None], (1, self._channels)).reshape(-1)
+                        audio_data = audio_np.tobytes()
                     
                     try:
                         self._audio_queue.put(audio_data, timeout=0.1)

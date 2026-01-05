@@ -17,6 +17,7 @@ import collections
 import mlx_whisper
 import numpy as np
 from loguru import logger
+from services.audio_output_registry import get_output_service
 
 # Global lock for Metal access
 metal_lock = asyncio.Lock()
@@ -46,26 +47,15 @@ class MLXWhisperService(AIService):
 
     def _is_bot_speaking(self) -> bool:
         """Check if the bot is currently speaking (for echo suppression)."""
-        try:
-            from services.pyaudio_output_service import PyAudioOutputService
-            output_service = PyAudioOutputService.get_instance()
-            if output_service:
-                return output_service.is_speaking
-        except Exception:
-            pass
-        return False
+        output_service = get_output_service()
+        return bool(output_service and output_service.is_speaking)
     
     def _get_bot_speaking_duration(self) -> float:
         """Get how long the bot has been speaking (for interrupt detection)."""
-        try:
-            from services.pyaudio_output_service import PyAudioOutputService
-            output_service = PyAudioOutputService.get_instance()
-            if output_service and output_service._last_audio_time > 0:
-                # Return how long ago audio started (approximation)
-                return time.time() - output_service._last_audio_time
-        except Exception:
-            pass
-        return float('inf')
+        output_service = get_output_service()
+        if output_service and output_service.last_audio_time > 0:
+            return time.time() - output_service.last_audio_time
+        return float("inf")
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)

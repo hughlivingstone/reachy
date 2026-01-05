@@ -1,4 +1,5 @@
 pipecat-ai
+reachy_mini>=1.2.6
 sounddevice
 pyaudio
 mlx

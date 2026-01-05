@@ -12,6 +12,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADState
 from loguru import logger
+from services.audio_output_registry import get_output_service
 
 class VADService(FrameProcessor):
     """
@@ -47,14 +48,8 @@ class VADService(FrameProcessor):
 
     def _is_bot_speaking(self):
         """Check if the bot is currently playing audio."""
-        try:
-            from services.pyaudio_output_service import PyAudioOutputService
-            output_service = PyAudioOutputService.get_instance()
-            if output_service:
-                return output_service.is_speaking
-        except Exception:
-            pass
-        return False
+        output_service = get_output_service()
+        return bool(output_service and output_service.is_speaking)
 
     async def _handle_state_change(self, new_state: VADState, direction: FrameDirection):
         if new_state == VADState.SPEAKING:

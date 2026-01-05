@@ -164,6 +164,7 @@ class KokoroTTSService(AIService):
                 frame.id = str(uuid.uuid4())
                 frame.pts = None
                 frame.transport_destination = None
+                frame.audio_source = "tts"
                 
                 await self.push_frame(frame, direction)
                 # Small sleep to yield to the loop for real-time behavior

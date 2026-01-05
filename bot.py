@@ -360,10 +360,7 @@ async def main():
     # Configure Loguru
     logger.remove()
     logger.add(sys.stderr, format="<green>{time:HH:mm:ss.SSS}</green> | <level>{message}</level>")
-    
-    # MacBook Pro Speakers prefer 48kHz
-    SAMPLE_RATE = 48000 
-    
+
     logger.info("Initializing Services...")
     # AEC Service now implements "Hard Mute"
     aec_service = AECService()  
@@ -385,76 +382,128 @@ async def main():
     llm_service.register_function("clipboard_tool", clipboard_tool)
     
     tts_service = KokoroTTSService() 
-    
-    # Custom output service to fix silence on Mac
-    output_service = PyAudioOutputService(
-        sample_rate=SAMPLE_RATE,
-        channels=1,
-        device_index=2 # MacBook Pro Speakers
-    )
-    
-    logger.info("Initializing Transport...")
-    transport = LocalAudioTransport(
-        params=LocalAudioTransportParams(
-            audio_out_sample_rate=SAMPLE_RATE, 
-            audio_in_sample_rate=16000,
-            audio_out_enabled=False, # Disable default output to avoid hardware conflict
-            audio_in_enabled=True,
-            vad_enabled=False,      # Disable VAD here, we move it after AEC/Mute
-            vad_audio_passthrough=True
+
+    async def run_pipeline(input_device, output_service, vad_sample_rate: int):
+        # VAD Analyzer (after AEC)
+        vad_analyzer = WebRTCVADAnalyzer(mode=3, params=VADParams(min_volume=0.1))
+        # VAD Service handles detection
+        vad_service = VADService(analyzer=vad_analyzer, sample_rate=vad_sample_rate)
+
+        # Pipeline: Input -> Hard Mute -> VAD -> STT -> LLM -> TTS -> Output
+        pipeline = Pipeline([
+            input_device,              # Mic Input
+            aec_service,               # "Hard Mute" (Drops frames if bot speaking)
+            # video_service,             # Captures frames
+            vad_service,               # VAD
+            stt_service,               # STT
+            llm_service,               # LLM 
+            tts_service,               # TTS
+            output_service,            # Speaker Output
+        ])
+
+        task = PipelineTask(
+            pipeline,
+            params=PipelineParams(
+                allow_interruptions=True,
+            ),
         )
-    )
-    
-    # VAD Analyzer (after AEC)
-    vad_analyzer = WebRTCVADAnalyzer(mode=3, params=VADParams(min_volume=0.1))
-    # VAD Service handles detection
-    vad_service = VADService(analyzer=vad_analyzer)
 
-    input_device = transport.input()
+        runner = PipelineRunner()
 
-    # Pipeline: Input -> Hard Mute -> VAD -> STT -> LLM -> TTS -> Output
-    pipeline = Pipeline([
-        input_device,              # Mic Input
-        aec_service,               # "Hard Mute" (Drops frames if bot speaking)
-        # video_service,             # Captures frames
-        vad_service,               # VAD
-        stt_service,               # STT
-        llm_service,               # LLM 
-        tts_service,               # TTS
-        output_service,            # Speaker Output
-    ])
+        logger.info("Starting Voice Bot... Press Ctrl+C to exit.")
 
-    task = PipelineTask(
-        pipeline,
-        params=PipelineParams(
-            allow_interruptions=True, 
-        ),
-    )
+        # Set up signal handler
+        loop = asyncio.get_event_loop()
 
-    runner = PipelineRunner()
+        def signal_handler():
+            logger.warning("🛑 Shutting down...")
+            asyncio.create_task(task.queue_frame(EndFrame()))
 
-    logger.info("Starting Voice Bot... Press Ctrl+C to exit.")
-    
-    # Set up signal handler
-    loop = asyncio.get_event_loop()
-    def signal_handler():
-        logger.warning("🛑 Shutting down...")
-        asyncio.create_task(task.queue_frame(EndFrame()))
-    
-    try:
-        loop.add_signal_handler(signal.SIGINT, signal_handler)
-    except NotImplementedError:
-        pass
-        
-    # Push tools to the LLM
-    await task.queue_frame(LLMSetToolsFrame(tools=tools))
-    
-    try:
-        await runner.run(task)
-    except KeyboardInterrupt:
-        logger.warning("🛑 Interrupted, shutting down...")
-    finally:
-        logger.info("Cleanup complete.")
+        try:
+            loop.add_signal_handler(signal.SIGINT, signal_handler)
+        except NotImplementedError:
+            pass
+
+        # Push tools to the LLM
+        await task.queue_frame(LLMSetToolsFrame(tools=tools))
+
+        try:
+            await runner.run(task)
+        except KeyboardInterrupt:
+            logger.warning("🛑 Interrupted, shutting down...")
+        finally:
+            logger.info("Cleanup complete.")
+
+    audio_backend = os.getenv("AUDIO_BACKEND", "local").lower()
+    if audio_backend not in ("local", "reachy", "reachy_mini"):
+        logger.warning(f"⚠️ Unknown AUDIO_BACKEND '{audio_backend}', using 'local'")
+        audio_backend = "local"
+    if audio_backend in ("reachy", "reachy_mini"):
+        try:
+            from reachy_mini import ReachyMini
+        except ImportError as exc:
+            logger.error(f"❌ Reachy Mini SDK not installed: {exc}")
+            return
+
+        from services.reachy_audio_input_service import ReachyAudioInputService
+        from services.reachy_audio_output_service import ReachyAudioOutputService
+
+        connection_mode = os.getenv("REACHY_CONNECTION_MODE", "auto").lower()
+        if connection_mode not in ("auto", "localhost_only", "network"):
+            logger.warning(f"⚠️ Invalid REACHY_CONNECTION_MODE '{connection_mode}', using 'auto'")
+            connection_mode = "auto"
+        media_backend = os.getenv("REACHY_MEDIA_BACKEND", "default")
+        reachy_log_level = os.getenv("REACHY_LOG_LEVEL", "INFO")
+        reachy_output_gain = os.getenv("REACHY_OUTPUT_GAIN", "1.0")
+        try:
+            reachy_output_gain = float(reachy_output_gain)
+        except ValueError:
+            logger.warning(f"⚠️ Invalid REACHY_OUTPUT_GAIN '{reachy_output_gain}', using 1.0")
+            reachy_output_gain = 1.0
+        reachy_output_gain = max(0.0, min(reachy_output_gain, 1.0))
+
+        logger.info("Initializing Reachy audio backend...")
+        with ReachyMini(
+            connection_mode=connection_mode,
+            media_backend=media_backend,
+            log_level=reachy_log_level,
+        ) as mini:
+            input_device = ReachyAudioInputService(mini)
+            output_service = ReachyAudioOutputService(mini, gain=reachy_output_gain)
+            vad_sample_rate = mini.media.get_input_audio_samplerate() or 16000
+            await run_pipeline(input_device, output_service, vad_sample_rate)
+    else:
+        logger.info("Initializing local audio backend...")
+        # MacBook Pro Speakers prefer 48kHz
+        output_sample_rate = 48000
+        output_device_index = os.getenv("AUDIO_OUTPUT_DEVICE_INDEX", "2")
+        try:
+            output_device_index = int(output_device_index)
+        except ValueError:
+            logger.warning(f"⚠️ Invalid AUDIO_OUTPUT_DEVICE_INDEX '{output_device_index}', using 2")
+            output_device_index = 2
+
+        # Custom output service to fix silence on Mac
+        output_service = PyAudioOutputService(
+            sample_rate=output_sample_rate,
+            channels=1,
+            device_index=output_device_index,
+        )
+
+        logger.info("Initializing Transport...")
+        transport = LocalAudioTransport(
+            params=LocalAudioTransportParams(
+                audio_out_sample_rate=output_sample_rate,
+                audio_in_sample_rate=16000,
+                audio_out_enabled=False,  # Disable default output to avoid hardware conflict
+                audio_in_enabled=True,
+                vad_enabled=False,       # Disable VAD here, we move it after AEC/Mute
+                vad_audio_passthrough=True,
+            )
+        )
+
+        input_device = transport.input()
+        await run_pipeline(input_device, output_service, vad_sample_rate=16000)
 
 if __name__ == "__main__":
     try:
